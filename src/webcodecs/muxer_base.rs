@@ -88,6 +88,8 @@ pub struct StoredVideoTrackInfo {
   pub codec: String,
   pub width: u32,
   pub height: u32,
+  /// Frame rate (numerator, denominator) - used to calculate timescale
+  pub framerate: Option<(u32, u32)>,
 }
 
 /// Stored audio track info (extracted from config)
@@ -185,6 +187,10 @@ pub struct GenericVideoTrackConfig {
   pub extradata: Option<Vec<u8>>,
   /// Whether this track has alpha channel (VP9 alpha support)
   pub has_alpha: bool,
+  /// Frame rate (numerator, denominator) - optional, used to set r_frame_rate and avg_frame_rate
+  pub framerate: Option<(u32, u32)>,
+  /// Codec tag (FourCC) - e.g., hev1 vs hvc1 for HEVC
+  pub codec_tag: Option<u32>,
 }
 
 /// Generic audio track configuration passed to base implementation
@@ -252,6 +258,14 @@ pub struct MuxerInner<F: MuxerFormat> {
   last_video_pts: i64,
   /// Last audio PTS written (to ensure monotonically increasing)
   last_audio_pts: i64,
+  /// Video frame counter (for precise PTS calculation)
+  video_frame_count: u64,
+  /// Ticks per video frame in stream time base (set after header written)
+  /// For 30fps with timescale=57600: ticks_per_frame = 1920
+  video_ticks_per_frame: Option<u64>,
+  /// PTS offset for B-frame videos (set from first frame's PTS-DTS difference)
+  /// Used to normalize PTS to start from 0
+  video_pts_offset: Option<i64>,
   /// Phantom data for format type
   _format: PhantomData<F>,
 }
@@ -276,6 +290,9 @@ impl<F: MuxerFormat> MuxerInner<F> {
       muxer_options: options,
       last_video_pts: -1,
       last_audio_pts: -1,
+      video_frame_count: 0,
+      video_ticks_per_frame: None,
+      video_pts_offset: None,
       _format: PhantomData,
     })
   }
@@ -303,6 +320,9 @@ impl<F: MuxerFormat> MuxerInner<F> {
       muxer_options: options,
       last_video_pts: -1,
       last_audio_pts: -1,
+      video_frame_count: 0,
+      video_ticks_per_frame: None,
+      video_pts_offset: None,
       _format: PhantomData,
     })
   }
@@ -339,6 +359,8 @@ impl<F: MuxerFormat> MuxerInner<F> {
       time_base: AVRational::MICROSECONDS,
       bitrate: None,
       extradata: config.extradata,
+      framerate: config.framerate,
+      codec_tag: config.codec_tag,
     };
 
     self.muxer.add_video_stream(&stream_config).map_err(|e| {
@@ -352,6 +374,7 @@ impl<F: MuxerFormat> MuxerInner<F> {
       codec: config.codec,
       width: config.width,
       height: config.height,
+      framerate: config.framerate,
     });
 
     Ok(())
@@ -404,15 +427,50 @@ impl<F: MuxerFormat> MuxerInner<F> {
   /// Ensure header is written, transitioning state if needed
   fn ensure_header_written(&mut self) -> Result<()> {
     if self.state == MuxerState::ConfiguringTracks {
-      self
-        .muxer
-        .write_header(Some(&self.muxer_options))
-        .map_err(|e| {
-          Error::new(
-            Status::GenericFailure,
-            format!("Failed to write header: {}", e),
-          )
-        })?;
+      // Calculate video_track_timescale from framerate if available
+      let mut options = self.muxer_options.clone();
+      let mut ticks_per_frame: Option<u64> = None;
+
+      if options.video_track_timescale.is_none()
+        && F::FORMAT == crate::codec::muxer::ContainerFormat::Mp4
+      {
+        if let Some(ref video_track) = self.video_track_info {
+          if let Some((framerate_num, framerate_den)) = video_track.framerate {
+            // Calculate timescale using Chrome's algorithm:
+            // timescale = framerate_num^2 * 64 / framerate_den
+            // This ensures:
+            // 1. Integer ticks per frame (timescale / fps = framerate_num * 64)
+            // 2. Sufficiently large timescale for precision
+            // Examples:
+            //   30fps: 30^2 * 64 = 57600 (ticks per frame = 1920)
+            //   24fps: 24^2 * 64 = 36864 (ticks per frame = 1536)
+            //   60fps: 60^2 * 64 = 230400 (ticks per frame = 3840)
+            //   29.97fps (30000/1001): 30000^2 * 64 / 1001 = ~57542857
+            let timescale =
+              (framerate_num as u64 * framerate_num as u64 * 64 / framerate_den as u64) as u32;
+
+            // Calculate ticks per frame for precise PTS calculation
+            // ticks_per_frame = timescale / fps = timescale * framerate_den / framerate_num
+            // For 30fps: 57600 * 1 / 30 = 1920
+            ticks_per_frame =
+              Some((timescale as u64 * framerate_den as u64) / framerate_num as u64);
+
+            options.video_track_timescale = Some(timescale);
+            // Store framerate in options so it can be re-applied after write_header
+            options.framerate = Some((framerate_num, framerate_den));
+          }
+        }
+      }
+
+      self.muxer.write_header(Some(&options)).map_err(|e| {
+        Error::new(
+          Status::GenericFailure,
+          format!("Failed to write header: {}", e),
+        )
+      })?;
+
+      // Store ticks_per_frame for precise PTS calculation
+      self.video_ticks_per_frame = ticks_per_frame;
       self.state = MuxerState::Muxing;
     }
     Ok(())
@@ -444,6 +502,10 @@ impl<F: MuxerFormat> MuxerInner<F> {
     let chunk_type = chunk.chunk_type()?;
     let timestamp = chunk.timestamp()?;
     let duration = chunk.duration()?;
+    // Get internal DTS if available (for B-frame support)
+    let chunk_dts = chunk.dts()?;
+    // Get original PTS from encoder (for B-frame support)
+    let chunk_original_pts = chunk.original_pts()?;
 
     // Get packet using optimized path:
     // - If chunk has Packet (from encoder): shallow_clone shares buffer (zero-copy)
@@ -453,19 +515,102 @@ impl<F: MuxerFormat> MuxerInner<F> {
     // Set packet properties
     packet.set_stream_index(video_index);
 
-    // Ensure monotonically increasing PTS (video time base is microseconds)
-    let pts = if timestamp <= self.last_video_pts {
-      self.last_video_pts + 1
+    // Calculate PTS based on frame counter for precise timing (no floating point errors)
+    // This is critical for smooth playback - using frame index * ticks_per_frame
+    // instead of converting from microseconds avoids cumulative rounding errors
+    let (pts, dts, dur) = if let Some(ticks_per_frame) = self.video_ticks_per_frame {
+      let frame_idx = self.video_frame_count;
+      self.video_frame_count += 1;
+
+      // For B-frames: frames arrive in decode order (DTS order) from encoder,
+      // but we need correct PTS for display order.
+      //
+      // When we have original_pts and chunk_dts from the encoder:
+      // - Both are in encoder time_base (1/1000000 microseconds)
+      // - We compute their DIFFERENCE (which represents B-frame reordering)
+      // - Scale this difference to our target timebase
+      // - DTS = frame_count * ticks_per_frame (monotonic decode order)
+      // - PTS = DTS + scaled_difference - first_frame_offset (normalized to start from 0)
+
+      let dts = (frame_idx * ticks_per_frame) as i64;
+
+      let pts = if let (Some(orig_pts), Some(orig_dts)) = (chunk_original_pts, chunk_dts) {
+        // B-frames present: use original PTS/DTS relationship from encoder
+        // The difference (orig_pts - orig_dts) tells us how much ahead the display time is
+        // relative to decode time. This difference needs to be scaled to our timebase.
+
+        // Both orig_pts and orig_dts are in encoder time_base (microseconds)
+        // Scale the difference to our video timebase
+        if let Some(dst_tb) = self.muxer.video_time_base() {
+          use crate::ffi::AVRational;
+          let src_tb = AVRational::MICROSECONDS;
+          use crate::ffi::avutil::av_rescale_q;
+
+          // Scale the pts-dts offset to destination timebase
+          let pts_dts_offset_us = orig_pts - orig_dts;
+          let scaled_offset = unsafe { av_rescale_q(pts_dts_offset_us, src_tb, dst_tb) };
+
+          // Raw PTS = DTS + offset
+          let raw_pts = dts + scaled_offset;
+
+          // For the first frame (which is an I-frame), record its PTS as the offset
+          // We'll subtract this from both PTS and DTS to normalize the timeline
+          // This makes the first frame's PTS = 0, matching FFmpeg's behavior
+          if self.video_pts_offset.is_none() {
+            self.video_pts_offset = Some(raw_pts);
+          }
+
+          // Subtract the offset from PTS (DTS will also be adjusted below)
+          raw_pts - self.video_pts_offset.unwrap_or(0)
+        } else {
+          dts // Fallback
+        }
+      } else {
+        // No B-frames: use frame counter for both (precise timing)
+        dts
+      };
+
+      // Adjust DTS by the same offset to maintain correct PTS-DTS relationship
+      let adjusted_dts = if self.video_pts_offset.is_some() {
+        dts - self.video_pts_offset.unwrap_or(0)
+      } else {
+        dts
+      };
+
+      (pts, adjusted_dts, ticks_per_frame as i64)
     } else {
-      timestamp
+      // Fallback: convert from microseconds (may have precision loss)
+      let pts = if timestamp <= self.last_video_pts {
+        self.last_video_pts + 1
+      } else {
+        timestamp
+      };
+      self.last_video_pts = pts;
+
+      // Convert timestamps from microseconds to stream time base
+      if let Some(dst_tb) = self.muxer.video_time_base() {
+        use crate::ffi::AVRational;
+        let src_tb = AVRational::MICROSECONDS; // 1/1000000
+        use crate::ffi::avutil::av_rescale_q;
+        let scaled_pts = unsafe { av_rescale_q(pts, src_tb, dst_tb) };
+        let scaled_dts = if let Some(orig_dts) = chunk_dts {
+          unsafe { av_rescale_q(orig_dts, src_tb, dst_tb) }
+        } else {
+          scaled_pts
+        };
+        let scaled_dur = duration
+          .map(|d| unsafe { av_rescale_q(d, src_tb, dst_tb) })
+          .unwrap_or(0);
+        (scaled_pts, scaled_dts, scaled_dur)
+      } else {
+        let dts = chunk_dts.unwrap_or(pts);
+        (pts, dts, duration.unwrap_or(0))
+      }
     };
-    self.last_video_pts = pts;
 
     packet.set_pts(pts);
-    packet.set_dts(pts);
-    if let Some(dur) = duration {
-      packet.set_duration(dur);
-    }
+    packet.set_dts(dts);
+    packet.set_duration(dur);
 
     // Set keyframe flag
     if chunk_type == EncodedVideoChunkType::Key {
@@ -627,6 +772,17 @@ impl<F: MuxerFormat> MuxerInner<F> {
         Status::GenericFailure,
         "Muxer already finalized",
       ));
+    }
+
+    // Force set frame rate before finalize to ensure correct metadata in MP4
+    if F::FORMAT == crate::codec::muxer::ContainerFormat::Mp4 {
+      if let Some(ref video_track) = self.video_track_info {
+        if let Some((framerate_num, framerate_den)) = video_track.framerate {
+          self
+            .muxer
+            .set_video_frame_rate(framerate_num, framerate_den);
+        }
+      }
     }
 
     // Finalize the muxer (writes trailer)

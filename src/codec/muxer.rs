@@ -7,10 +7,11 @@ use super::avio_context::CustomIOContext;
 use super::io_buffer::StreamingBufferHandle;
 use crate::ffi::accessors::{
   ffcodecpar_set_bit_rate, ffcodecpar_set_channels, ffcodecpar_set_codec_id,
-  ffcodecpar_set_codec_type, ffcodecpar_set_extradata, ffcodecpar_set_format,
-  ffcodecpar_set_frame_size, ffcodecpar_set_height, ffcodecpar_set_sample_rate,
-  ffcodecpar_set_width, fffmt_get_oformat_flags, fffmt_set_pb, ffstream_get_codecpar,
-  ffstream_get_index, ffstream_set_time_base,
+  ffcodecpar_set_codec_tag, ffcodecpar_set_codec_type, ffcodecpar_set_extradata,
+  ffcodecpar_set_format, ffcodecpar_set_frame_size, ffcodecpar_set_height,
+  ffcodecpar_set_sample_rate, ffcodecpar_set_width, fffmt_get_oformat_flags, fffmt_get_stream,
+  fffmt_set_pb, ffstream_get_codecpar, ffstream_get_index, ffstream_get_time_base,
+  ffstream_set_avg_frame_rate, ffstream_set_r_frame_rate, ffstream_set_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, av_interleaved_write_frame, av_write_trailer, avfmt_flag,
@@ -78,6 +79,10 @@ pub struct VideoStreamConfig {
   pub bitrate: Option<u64>,
   /// Codec extradata (avcC, hvcC, av1C, etc.)
   pub extradata: Option<Vec<u8>>,
+  /// Frame rate (numerator, denominator) - used to set r_frame_rate and avg_frame_rate
+  pub framerate: Option<(u32, u32)>,
+  /// Codec tag (FourCC) - e.g., hev1 vs hvc1 for HEVC
+  pub codec_tag: Option<u32>,
 }
 
 /// Audio stream configuration
@@ -111,6 +116,12 @@ pub struct MuxerOptions {
   /// Enable live streaming mode for WebM/MKV
   /// When enabled, clusters are output as soon as complete (cluster-at-a-time)
   pub live: bool,
+  /// Video track timescale for MP4 (0 = auto, based on time_base)
+  /// Setting this can improve playback compatibility
+  pub video_track_timescale: Option<u32>,
+  /// Frame rate (numerator, denominator) - used internally to re-apply after write_header
+  /// This is set automatically from video track config
+  pub framerate: Option<(u32, u32)>,
 }
 
 /// Muxer context wrapper
@@ -131,6 +142,10 @@ pub struct MuxerContext {
   finalized: bool,
   /// Container format
   format: ContainerFormat,
+  /// Video stream time base (set after write_header)
+  video_time_base: Option<AVRational>,
+  /// Audio stream time base (set after write_header)
+  audio_time_base: Option<AVRational>,
 }
 
 impl MuxerContext {
@@ -190,6 +205,8 @@ impl MuxerContext {
       header_written: false,
       finalized: false,
       format,
+      video_time_base: None,
+      audio_time_base: None,
     })
   }
 
@@ -223,6 +240,11 @@ impl MuxerContext {
       ffcodecpar_set_codec_type(codecpar, media_type::VIDEO);
       ffcodecpar_set_codec_id(codecpar, config.codec_id as c_int);
 
+      // Set codec tag if provided (e.g., hev1 vs hvc1 for HEVC)
+      if let Some(codec_tag) = config.codec_tag {
+        ffcodecpar_set_codec_tag(codecpar, codec_tag);
+      }
+
       // Set dimensions
       ffcodecpar_set_width(codecpar, config.width as c_int);
       ffcodecpar_set_height(codecpar, config.height as c_int);
@@ -245,6 +267,12 @@ impl MuxerContext {
 
       // Set time base on stream
       ffstream_set_time_base(stream, config.time_base.num, config.time_base.den);
+
+      // Set frame rate if provided (for better playback compatibility)
+      if let Some((framerate_num, framerate_den)) = config.framerate {
+        ffstream_set_r_frame_rate(stream, framerate_num as c_int, framerate_den as c_int);
+        ffstream_set_avg_frame_rate(stream, framerate_num as c_int, framerate_den as c_int);
+      }
     }
 
     // Get stream index
@@ -352,6 +380,15 @@ impl MuxerContext {
             crate::ffi::avutil::av_dict_set(&mut dict_ptr, key.as_ptr(), value.as_ptr(), 0);
           }
         }
+
+        // Set video_track_timescale if provided (for better playback compatibility)
+        if let Some(timescale) = opts.video_track_timescale {
+          let key = CString::new("video_track_timescale").unwrap();
+          let value = CString::new(timescale.to_string()).unwrap();
+          unsafe {
+            crate::ffi::avutil::av_dict_set(&mut dict_ptr, key.as_ptr(), value.as_ptr(), 0);
+          }
+        }
       } else if (self.format == ContainerFormat::WebM || self.format == ContainerFormat::Mkv)
         && opts.live
       {
@@ -376,6 +413,61 @@ impl MuxerContext {
 
     if ret < 0 {
       return Err(CodecError::Ffmpeg(crate::ffi::FFmpegError::from_code(ret)));
+    }
+
+    // After write_header, update stream time_base and frame rates if video_track_timescale was set
+    // This ensures the stream metadata matches the MP4 container timescale
+    if let Some(opts) = options {
+      if self.format == ContainerFormat::Mp4 {
+        if let Some(timescale) = opts.video_track_timescale {
+          if let Some(video_idx) = self.video_stream_index {
+            unsafe {
+              let stream = fffmt_get_stream(self.ptr.as_ptr(), video_idx as u32);
+              if !stream.is_null() {
+                // Update time_base to match the timescale used in MP4 container
+                ffstream_set_time_base(stream, 1, timescale as c_int);
+
+                // Force set frame rates to exact values
+                // (FFmpeg may have recalculated them during write_header)
+                if let Some((framerate_num, framerate_den)) = opts.framerate {
+                  ffstream_set_r_frame_rate(stream, framerate_num as c_int, framerate_den as c_int);
+                  // Force avg_frame_rate to match r_frame_rate exactly
+                  ffstream_set_avg_frame_rate(
+                    stream,
+                    framerate_num as c_int,
+                    framerate_den as c_int,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Store the actual stream time bases after write_header
+    // These may have been modified by FFmpeg during header writing
+    if let Some(video_idx) = self.video_stream_index {
+      unsafe {
+        let stream = fffmt_get_stream(self.ptr.as_ptr(), video_idx as u32);
+        if !stream.is_null() {
+          let mut num: c_int = 0;
+          let mut den: c_int = 0;
+          ffstream_get_time_base(stream, &mut num, &mut den);
+          self.video_time_base = Some(AVRational::new(num, den));
+        }
+      }
+    }
+    if let Some(audio_idx) = self.audio_stream_index {
+      unsafe {
+        let stream = fffmt_get_stream(self.ptr.as_ptr(), audio_idx as u32);
+        if !stream.is_null() {
+          let mut num: c_int = 0;
+          let mut den: c_int = 0;
+          ffstream_get_time_base(stream, &mut num, &mut den);
+          self.audio_time_base = Some(AVRational::new(num, den));
+        }
+      }
     }
 
     self.header_written = true;
@@ -490,6 +582,16 @@ impl MuxerContext {
     self.audio_stream_index
   }
 
+  /// Get video stream time base (available after write_header)
+  pub fn video_time_base(&self) -> Option<AVRational> {
+    self.video_time_base
+  }
+
+  /// Get audio stream time base (available after write_header)
+  pub fn audio_time_base(&self) -> Option<AVRational> {
+    self.audio_time_base
+  }
+
   /// Check if header has been written
   pub fn is_header_written(&self) -> bool {
     self.header_written
@@ -500,6 +602,18 @@ impl MuxerContext {
     self.finalized
   }
 
+  /// Force set video frame rates (useful before finalize to ensure correct metadata)
+  pub fn set_video_frame_rate(&mut self, framerate_num: u32, framerate_den: u32) {
+    if let Some(video_idx) = self.video_stream_index {
+      unsafe {
+        let stream = fffmt_get_stream(self.ptr.as_ptr(), video_idx as u32);
+        if !stream.is_null() {
+          ffstream_set_r_frame_rate(stream, framerate_num as c_int, framerate_den as c_int);
+          ffstream_set_avg_frame_rate(stream, framerate_num as c_int, framerate_den as c_int);
+        }
+      }
+    }
+  }
   /// Check if format needs global header
   pub fn needs_global_header(&self) -> bool {
     let flags = unsafe { fffmt_get_oformat_flags(self.ptr.as_ptr()) };
